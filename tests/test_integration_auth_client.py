@@ -255,3 +255,51 @@ class TestNoCredentialsInLogs:
         result = redact.redact_url(f"http://host:8099/api/cookies?api_key={LEGACY_KEY}")
 
         assert result == "http://host:8099/api/cookies"
+
+
+class TestAddonLookup:
+    """The add-on is found through Home Assistant's own Supervisor client."""
+
+    @pytest.fixture
+    def addons(self, monkeypatch):
+        import sys
+        from types import ModuleType, SimpleNamespace
+
+        found = []
+
+        class Addons:
+            async def list(self):
+                return [SimpleNamespace(slug=slug, state=state) for slug, state in found]
+
+        module = ModuleType("homeassistant.components.hassio")
+        module.get_supervisor_client = lambda hass: SimpleNamespace(addons=Addons())
+        monkeypatch.setitem(sys.modules, "homeassistant.components.hassio", module)
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "must-not-be-used")
+        return found
+
+    def test_a_started_addon_is_resolved_without_a_direct_request(self, hass, addons, monkeypatch):
+        import aiohttp
+
+        def no_request(*args, **kwargs):
+            raise AssertionError("the Supervisor API was called directly")
+
+        monkeypatch.setattr(aiohttp, "ClientSession", no_request)
+        addons += [("core_ssh", "started"), ("abc_familylink-playwright", "started")]
+
+        url = asyncio.run(AddonCookieClient(hass)._get_addon_url())
+
+        assert url == "http://abc-familylink-playwright:8099"
+
+    def test_an_addon_that_starts_late_is_found_on_the_next_try(self, hass, addons):
+        client = AddonCookieClient(hass)
+        addons.append(("abc_familylink-playwright", "stopped"))
+        assert asyncio.run(client._get_addon_url()) is None
+
+        addons[:] = [("abc_familylink-playwright", "started")]
+        assert asyncio.run(client._get_addon_url()) == "http://abc-familylink-playwright:8099"
+
+    def test_without_a_supervisor_nothing_is_looked_up(self, hass, addons, monkeypatch):
+        monkeypatch.delenv("SUPERVISOR_TOKEN")
+        addons.append(("abc_familylink-playwright", "started"))
+
+        assert asyncio.run(AddonCookieClient(hass)._get_addon_url()) is None
