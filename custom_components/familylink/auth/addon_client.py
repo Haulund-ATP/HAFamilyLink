@@ -128,33 +128,44 @@ class AddonCookieClient:
         Each addon gets a Docker DNS hostname derived from its slug
         (underscores replaced with hyphens).
         """
-        token = os.environ.get("SUPERVISOR_TOKEN")
-        if not token:
-            return None
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    "http://supervisor/addons",
-                    headers={"Authorization": f"Bearer {token}"},
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    if resp.status != 200:
-                        return None
-                    data = await resp.json()
-                    addons = data.get("data", {}).get("addons", [])
-                    for addon in addons:
-                        slug = addon.get("slug", "")
-                        if (
-                            slug.endswith(f"_{_ADDON_SLUG_SUFFIX}")
-                            and addon.get("state") == "started"
-                        ):
-                            hostname = slug.replace("_", "-")
-                            url = f"http://{hostname}:{_ADDON_PORT}"
-                            _LOGGER.debug("Resolved addon URL via Supervisor: %s", url)
-                            return url
+            for slug, state in await self._list_addons():
+                if slug.endswith(f"_{_ADDON_SLUG_SUFFIX}") and state == "started":
+                    hostname = slug.replace("_", "-")
+                    url = f"http://{hostname}:{_ADDON_PORT}"
+                    _LOGGER.debug("Resolved addon URL via Supervisor: %s", url)
+                    return url
         except Exception as err:
             _LOGGER.debug("Could not resolve addon URL via Supervisor: %s", err)
         return None
+
+    async def _list_addons(self) -> list[tuple[str, str | None]]:
+        """Return (slug, state) of the installed add-ons.
+
+        Uses Home Assistant's own Supervisor client: calling the Supervisor
+        API directly with SUPERVISOR_TOKEN is deprecated and stops working in
+        Home Assistant 2027.6. Empty when there is no Supervisor.
+        """
+        if not os.environ.get("SUPERVISOR_TOKEN"):
+            return []
+        try:
+            from homeassistant.components.hassio import get_supervisor_client
+        except ImportError:
+            # Older Home Assistant without a shared Supervisor client.
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    "http://supervisor/addons",
+                    headers={"Authorization": f"Bearer {os.environ['SUPERVISOR_TOKEN']}"},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json()
+            return [
+                (addon.get("slug", ""), addon.get("state"))
+                for addon in data.get("data", {}).get("addons", [])
+            ]
+        addons = await get_supervisor_client(self.hass).addons.list()
+        return [(addon.slug, addon.state) for addon in addons]
 
     async def _get_addon_url(self) -> str | None:
         """Get the Supervisor-resolved addon URL, caching the lookup.
@@ -163,9 +174,11 @@ class AddonCookieClient:
         cannot be discovered via the Supervisor (non-HAOS setups).
         """
         if not self._supervisor_url_resolved:
-            self._supervisor_url_resolved = True
             resolved = await self._resolve_addon_url()
             if resolved:
+                # Only a successful lookup is kept: the add-on may simply not
+                # have started yet when Home Assistant boots.
+                self._supervisor_url_resolved = True
                 self._detected_url = resolved
                 _LOGGER.info("Addon URL resolved via Supervisor: %s", resolved)
         return self._detected_url
