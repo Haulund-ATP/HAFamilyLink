@@ -33,6 +33,7 @@ class FamilyLinkDataUpdateCoordinator(DataUpdateCoordinator):
 		self.entry = entry
 		self.client: FamilyLinkClient | None = None
 		self._devices: dict[str, dict[str, Any]] = {}
+		self.child_device_ids: dict[str, str] = {}  # child_id -> registry id of the child's hub device
 		self._is_retrying_auth = False  # Prevent infinite retry loops
 		self._auth_notification_sent = False  # Only send auth notification once
 		self._pending_lock_states: dict[str, tuple[bool, float]] = {}  # device_id -> (locked, timestamp)
